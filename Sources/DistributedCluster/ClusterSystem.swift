@@ -1633,15 +1633,16 @@ extension ClusterSystem {
         target: RemoteCallTarget,
         invocation: InvocationEncoder
     ) async throws -> Any {
-        try await self.filterIncomingCall(to: recipient, target: target)
         var directDecoder = ClusterInvocationDecoder(system: self, invocation: invocation)
         let directReturn = LocalCallResult()
-        try await executeDistributedTarget(
-            on: recipient,
-            target: target,
-            invocationDecoder: &directDecoder,
-            handler: ClusterInvocationResultHandler(directReturn: directReturn)
-        )
+        try await self.interceptIncomingCall(to: recipient, target: target) {
+            try await executeDistributedTarget(
+                on: recipient,
+                target: target,
+                invocationDecoder: &directDecoder,
+                handler: ClusterInvocationResultHandler(directReturn: directReturn)
+            )
+        }
         guard let result = directReturn.result else {
             throw RemoteCallError(.invalidReply(UUID()), on: id, target: target)
         }
@@ -1650,10 +1651,30 @@ extension ClusterSystem {
 }
 
 extension ClusterSystem {
-    /// Refuses a call to `actor` that the incoming call filter, when one is set, refuses.
-    private func filterIncomingCall(to actor: any DistributedActor, target: RemoteCallTarget) async throws {
-        guard let filter = self.settings.remoteCall.incomingCallFilter else { return }
-        try await filter(actor, target)
+    /// Runs `call`, a call to `actor`, through the incoming call interceptor, when one is set: it
+    /// refuses the call by throwing, or runs it.
+    private func interceptIncomingCall(
+        to actor: any DistributedActor,
+        target: RemoteCallTarget,
+        _ call: () async throws -> Void
+    ) async throws {
+        guard let interceptor = self.settings.remoteCall.incomingCallInterceptor else { return try await call() }
+        var ran = false
+        try await interceptor(actor, target) {
+            ran = true
+            try await call()
+        }
+        guard ran else { throw IncomingCallNotRun(target: target.identifier) }
+    }
+}
+
+/// An ``ClusterSystemSettings/RemoteCallSettings/incomingCallInterceptor`` returned without running
+/// the call it was given, or refusing it.
+public struct IncomingCallNotRun: Error, Codable, Sendable, CustomStringConvertible {
+    public let target: String
+
+    public var description: String {
+        "The incoming call interceptor returned without running the call to \(self.target)"
     }
 }
 
@@ -1705,13 +1726,14 @@ extension ClusterSystem {
                         using: self.serialization,
                         log: self.log
                     ) {
-                        try await self.filterIncomingCall(to: actor, target: target)
-                        try await executeDistributedTarget(
-                            on: actor,
-                            target: target,
-                            invocationDecoder: &decoder,
-                            handler: resultHandler
-                        )
+                        try await self.interceptIncomingCall(to: actor, target: target) {
+                            try await executeDistributedTarget(
+                                on: actor,
+                                target: target,
+                                invocationDecoder: &decoder,
+                                handler: resultHandler
+                            )
+                        }
                     }
                 } catch {
                     // FIXME(distributed): is this right?

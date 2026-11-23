@@ -58,14 +58,15 @@ final class TaskLocalPropagationClusteredTests: ClusteredActorSystemsXCTestCase 
         XCTAssertEqual(seen, ["ann", nil])
     }
 
-    func test_incomingCallFilter_seesTheTaskLocalsTheCallCameWith() async throws {
+    func test_incomingCallInterceptor_seesTheTaskLocalsTheCallCameWith() async throws {
         let refused = TaskLocalRefusal()
         let (first, second) = await self.setUpPair { settings in
             self.declaring(&settings)
             settings.serialization.registerInbound(TaskLocalRefusal.self)
             // Refuses a call made for "bob", by the task-local it arrived with.
-            settings.remoteCall.incomingCallFilter = { _, _ in
+            settings.remoteCall.incomingCallInterceptor = { _, _, call in
                 if Traveling.request == "bob" { throw refused }
+                try await call()
             }
         }
         try await self.joinNodes(node: first, with: second)
@@ -78,7 +79,7 @@ final class TaskLocalPropagationClusteredTests: ClusteredActorSystemsXCTestCase 
             _ = try await Traveling.$request.withValue("bob") { try await remote.read() }
         }
         guard error is TaskLocalRefusal else {
-            throw TestError("Expected the filter's refusal, got: \(error)")
+            throw TestError("Expected the interceptor's refusal, got: \(error)")
         }
     }
 
