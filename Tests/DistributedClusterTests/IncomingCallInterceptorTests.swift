@@ -31,11 +31,21 @@ private distributed actor Counter {
     distributed func value() -> Int {
         self.count
     }
+
+    /// Who the call it's handling was run for, as the interceptor set it.
+    distributed func runFor() -> String? {
+        RunFor.name
+    }
+}
+
+/// What an interceptor sets around a call, for its target to see.
+private enum RunFor {
+    @TaskLocal static var name: String?
 }
 
 private struct Refused: Error, Codable {}
 
-/// The calls a filter was asked about: each one's actor and target.
+/// The calls an interceptor was given: each one's actor and target.
 private actor Asked {
     private(set) var calls: [(ActorID, String)] = []
 
@@ -46,11 +56,14 @@ private actor Asked {
     }
 }
 
-/// Lets every call through but `increment`, recording each one it's asked about.
-private func refusingIncrement(asked: Asked) -> @Sendable (any DistributedActor, RemoteCallTarget) async throws -> Void {
-    { actor, target in
+/// Runs every call but `increment`, which it refuses, recording each one it's given.
+private func refusingIncrement(
+    asked: Asked
+) -> @Sendable (any DistributedActor, RemoteCallTarget, () async throws -> Void) async throws -> Void {
+    { actor, target, call in
         await asked.record(actor, target)
         if target.identifier.contains("increment") { throw Refused() }
+        try await call()
     }
 }
 
@@ -100,11 +113,11 @@ private struct ToCounter: RemoteCallInterceptor {
     }
 }
 
-final class IncomingCallFilterTests: ClusteredActorSystemsXCTestCase {
-    func test_remoteCall_refusedByTheFilter_doesNotRun_andThrowsItsError() async throws {
+final class IncomingCallInterceptorTests: ClusteredActorSystemsXCTestCase {
+    func test_remoteCall_refusedByTheInterceptor_doesNotRun_andThrowsItsError() async throws {
         let asked = Asked()
         let owner = await setUpNode("owner") { settings in
-            settings.remoteCall.incomingCallFilter = refusingIncrement(asked: asked)
+            settings.remoteCall.incomingCallInterceptor = refusingIncrement(asked: asked)
             settings.serialization.registerInbound(Refused.self)
         }
         let caller = await setUpNode("caller") { settings in
@@ -119,21 +132,21 @@ final class IncomingCallFilterTests: ClusteredActorSystemsXCTestCase {
             _ = try await remote.increment()
         }
         guard error is Refused else {
-            throw TestError("Expected the filter's error, got: \(error)")
+            throw TestError("Expected the interceptor's error, got: \(error)")
         }
-        // Let through, and the refused call never ran.
+        // Run, and the refused call never ran.
         try await remote.value().shouldEqual(0)
 
-        // It's asked about every call an actor of this node takes, the cluster's own too, such as
+        // It's given every call an actor of this node takes, the cluster's own too, such as
         // SWIM's: these two are the counter's.
         let calls = await asked.calls
         calls.filter { $0.0 == counter.id }.count.shouldEqual(2)
     }
 
-    func test_localCallThroughAProxy_refusedByTheFilter_doesNotRun_andThrowsItsError() async throws {
+    func test_localCallThroughAProxy_refusedByTheInterceptor_doesNotRun_andThrowsItsError() async throws {
         let asked = Asked()
         let system = await setUpNode("owner") { settings in
-            settings.remoteCall.incomingCallFilter = refusingIncrement(asked: asked)
+            settings.remoteCall.incomingCallInterceptor = refusingIncrement(asked: asked)
         }
         let counter = Counter(actorSystem: system)
         let proxy: Counter = try system.interceptCalls(
@@ -146,7 +159,7 @@ final class IncomingCallFilterTests: ClusteredActorSystemsXCTestCase {
             _ = try await proxy.increment()
         }
         guard error is Refused else {
-            throw TestError("Expected the filter's error, got: \(error)")
+            throw TestError("Expected the interceptor's error, got: \(error)")
         }
         try await proxy.value().shouldEqual(0)
 
@@ -154,7 +167,63 @@ final class IncomingCallFilterTests: ClusteredActorSystemsXCTestCase {
         calls.map(\.0).shouldEqual([counter.id, counter.id])
     }
 
-    func test_withoutAFilter_everyCallRuns() async throws {
+    func test_remoteCall_runsWithWhatTheInterceptorSetsAroundIt() async throws {
+        let owner = await setUpNode("owner") { settings in
+            settings.remoteCall.incomingCallInterceptor = { actor, _, call in
+                guard actor is Counter else { return try await call() }
+                try await RunFor.$name.withValue("counter", operation: call)
+            }
+        }
+        let caller = await setUpNode("caller")
+        caller.cluster.join(endpoint: owner.cluster.endpoint)
+
+        let counter = Counter(actorSystem: owner)
+        let remote = try Counter.resolve(id: counter.id, using: caller)
+
+        try await remote.runFor().shouldEqual("counter")
+    }
+
+    func test_localCallThroughAProxy_runsWithWhatTheInterceptorSetsAroundIt() async throws {
+        let system = await setUpNode("owner") { settings in
+            settings.remoteCall.incomingCallInterceptor = { actor, _, call in
+                guard actor is Counter else { return try await call() }
+                try await RunFor.$name.withValue("counter", operation: call)
+            }
+        }
+        let counter = Counter(actorSystem: system)
+        let proxy: Counter = try system.interceptCalls(
+            to: Counter.self,
+            metadata: ActorMetadata(),
+            interceptor: ToCounter(counter: counter)
+        )
+
+        try await proxy.runFor().shouldEqual("counter")
+        // Set only around the call: the caller's task is as it was.
+        RunFor.name.shouldBeNil()
+    }
+
+    func test_callTheInterceptorNeitherRunsNorRefuses_fails() async throws {
+        let system = await setUpNode("owner") { settings in
+            settings.remoteCall.incomingCallInterceptor = { actor, _, call in
+                guard actor is Counter else { return try await call() }
+            }
+        }
+        let counter = Counter(actorSystem: system)
+        let proxy: Counter = try system.interceptCalls(
+            to: Counter.self,
+            metadata: ActorMetadata(),
+            interceptor: ToCounter(counter: counter)
+        )
+
+        let error = try await shouldThrow {
+            _ = try await proxy.increment()
+        }
+        guard error is IncomingCallNotRun else {
+            throw TestError("Expected the call to fail as not run, got: \(error)")
+        }
+    }
+
+    func test_withoutAnInterceptor_everyCallRuns() async throws {
         let owner = await setUpNode("owner")
         let caller = await setUpNode("caller")
         caller.cluster.join(endpoint: owner.cluster.endpoint)

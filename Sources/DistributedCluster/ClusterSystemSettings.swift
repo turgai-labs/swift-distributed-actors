@@ -517,21 +517,26 @@ extension ClusterSystemSettings {
 
         public var codableErrorAllowance: CodableErrorAllowanceSettings = .all
 
-        /// Decides, on the node an actor lives on, whether a call to it may run, just before its target
-        /// runs: a call that arrived from another node, or a local call made through a proxy, such as an
-        /// interceptor's or a resolved stub's.
+        /// Runs every call to an actor of this node, in place of the actor system, on the node the
+        /// actor lives on: a call that arrived from another node, or a local call made through a proxy,
+        /// such as an interceptor's or a resolved stub's. It's given the call's actor and target, and
+        /// `call`, which runs the target.
         ///
-        /// It's asked about every such call, including those the cluster makes to its own actors, such
-        /// as membership's, so a filter lets through the calls it doesn't decide.
+        /// It decides whether the call runs, and what it runs with:
+        /// - Throwing before `call` refuses the call: its target doesn't run, and the caller gets the
+        ///   error, as if the target had thrown it. A remote caller gets it as any thrown error,
+        ///   subject to ``codableErrorAllowance``.
+        /// - What it sets around `call`, such as a task-local, the target sees.
         ///
-        /// Throwing refuses the call: its target doesn't run, and the caller gets the error, as if the
-        /// target had thrown it. A remote caller gets it as any thrown error, subject to
-        /// ``codableErrorAllowance``. The filter runs in the task the target would run in, so it sees
-        /// the task-locals the target would see.
+        /// It runs `call` exactly once, unless it refuses: returning without running it fails the call
+        /// with ``IncomingCallNotRun``. It runs in the task the target runs in.
+        ///
+        /// It's given every such call, including those the cluster makes to its own actors, such as
+        /// membership's, so it runs the calls it doesn't decide about.
         ///
         /// A call made directly on a local actor's own instance doesn't go through the actor system, so
-        /// it isn't filtered.
-        public var incomingCallFilter: (@Sendable (_ actor: any DistributedActor, _ target: RemoteCallTarget) async throws -> Void)?
+        /// it isn't intercepted.
+        public var incomingCallInterceptor: (@Sendable (_ actor: any DistributedActor, _ target: RemoteCallTarget, _ call: () async throws -> Void) async throws -> Void)?
 
         public struct CodableErrorAllowanceSettings {
             internal enum CodableErrorAllowance {
