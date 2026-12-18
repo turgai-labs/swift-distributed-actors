@@ -15,9 +15,24 @@
 // ==== ----------------------------------------------------------------------------------------------------------------
 // MARK: Codable ActorID
 
+extension Encoder {
+    /// The cluster an id is written for: its serialization's, or the actor system Swift's own key
+    /// names, as any coder that carries distributed actors has it.
+    fileprivate var cluster: ClusterSystem? {
+        self.actorSerializationContext?.system ?? self.userInfo[.actorSystemKey] as? ClusterSystem
+    }
+}
+
+extension Decoder {
+    /// The cluster an id is read for, found as an encoder finds it.
+    fileprivate var cluster: ClusterSystem? {
+        self.actorSerializationContext?.system ?? self.userInfo[.actorSystemKey] as? ClusterSystem
+    }
+}
+
 extension ActorID: Codable {
     public func encode(to encoder: Encoder) throws {
-        let metadataSettings = encoder.actorSerializationContext?.system.settings.actorMetadata
+        let metadataSettings = encoder.cluster?.settings.actorMetadata
         let encodeCustomMetadata =
             metadataSettings?.encodeCustomMetadata ?? ({ _, _ in () })
 
@@ -78,8 +93,8 @@ extension ActorID: Codable {
                 metadata.wellKnown = value
             }
 
-            if let context = decoder.actorSerializationContext {
-                let decodeCustomMetadata = context.system.settings.actorMetadata.decodeCustomMetadata
+            if let cluster = decoder.cluster {
+                let decodeCustomMetadata = cluster.settings.actorMetadata.decodeCustomMetadata
                 try decodeCustomMetadata(metadataContainer, metadata)
 
                 //                for (key, value) in try decodeCustomMetadata(metadataContainer) {
@@ -96,7 +111,7 @@ extension ActorID: Codable {
         }
 
         // Let an installed plugin intercept calls to this ID, e.g. one made with `interceptCalls` on another node.
-        if let interceptor = decoder.actorSerializationContext?.system.settings.plugins.interceptor(for: self) {
+        if let interceptor = decoder.cluster?.settings.plugins.interceptor(for: self) {
             self.context = .init(lifecycle: nil, remoteCallInterceptor: interceptor, metadata: self.metadata)
         }
     }

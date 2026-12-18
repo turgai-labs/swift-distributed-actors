@@ -37,6 +37,31 @@ final class InterceptedReferenceTests: ClusteredActorSystemsXCTestCase {
         remembered.shouldEqual(["noted"])
     }
 
+    func test_interceptedReference_keptByCodersNamingItsSystem_isStillIntercepted() async throws {
+        let routes = RoutingPlugin()
+        let node = await self.setUpNode("node") { settings in
+            settings.propagateMetadata(\.route)
+            settings += routes
+        }
+        let greeter = RoutedGreeter(greeting: "hi", actorSystem: node)
+        routes.route("greeter", to: greeter.id)
+        let reference = try routes.reference(RoutedGreeter.self, routedTo: "greeter")
+
+        // Kept as a journal or a workflow keeps it: by plain JSON coders that only name the system.
+        let encoder = JSONEncoder()
+        encoder.userInfo[.actorSystemKey] = node
+        let decoder = JSONDecoder()
+        decoder.userInfo[.actorSystemKey] = node
+        let kept = try decoder.decode(RoutedGreeter.self, from: encoder.encode(reference))
+
+        // The route moves after it was kept: the kept reference follows it, as only an
+        // intercepted one does.
+        let moved = RoutedGreeter(greeting: "hello", actorSystem: node)
+        routes.route("greeter", to: moved.id)
+        let greeting = try await kept.greet()
+        greeting.shouldEqual("hello")
+    }
+
     func test_interceptedReference_sentToAnotherNode_isInterceptedThere() async throws {
         let firstRoutes = RoutingPlugin()
         let secondRoutes = RoutingPlugin()
